@@ -1,0 +1,21 @@
+{
+  "name": "s-animation",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Procedural glyph-field motion graphics — thousands of S glyphs organised by an implicit vector/density field.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "three": "^0.185.1"
+  },
+  "devDependencies": {
+    "@types/three": "^0.185.0",
+    "typescript": "^5.9.3",
+    "vite": "^7.1.14"
+  }
+}

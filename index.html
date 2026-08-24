@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>S · procedural glyph field</title>
+    <style>
+      :root { color-scheme: dark; }
+      html, body {
+        margin: 0; padding: 0; width: 100%; height: 100%;
+        background: #0a0a0a; overflow: hidden;
+        font: 11px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+        -webkit-font-smoothing: antialiased;
+      }
+      #stage {
+        position: fixed; inset: 0;
+        display: flex; align-items: center; justify-content: center;
+      }
+      #frame { position: relative; box-shadow: 0 0 0 1px #1f1f1f; }
+      #frame > canvas { display: block; width: 100%; height: 100%; }
+      #overlay {
+        position: absolute; inset: 0; width: 100%; height: 100%;
+        pointer-events: none;
+      }
+      /* Debug chrome lives outside the rendered frame; it is never captured. */
+      body.render-mode #frame { box-shadow: none; }
+    </style>
+  </head>
+  <body>
+    <div id="stage">
+      <div id="frame">
+        <canvas id="scene"></canvas>
+        <canvas id="overlay"></canvas>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
