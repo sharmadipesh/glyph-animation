@@ -7,17 +7,20 @@ import type { AnimationState } from './AnimationState'
  * The timeline.
  *
  * Everything is continuous. There are no topology cuts and no hard resets: the
- * form is a single capital-S centreline throughout, and the only thing that
- * changes is how strongly the field is bent into it (`formation`) and how large
- * that S is (`shapeScale`). Because both are smooth functions of t with
- * continuous velocity, scrubbing anywhere shows no jump in position, rotation,
- * size or brightness.
+ * form is one macro character throughout, and only two things move — how
+ * strongly the field is bent into it (`formation`) and how large that character
+ * is (`extent`).
  *
- *   P1  0.0 - 3.0   baseline scrambled field   formation 0
- *   P2  3.0 - 7.0   broad S emergence          formation 0 -> 0.72
- *   P3  7.0 - 10.5  readable large S           formation ~1, full extent
- *   P4 10.5 - 13.5  central contraction        extent shrinks, stays formed
- *   P5 13.5 - 18.0  release to baseline        formation -> 0, loops to P1
+ * Boundaries are the usual source of one-frame pops, so the shared curves below
+ * are written once as pure functions of t and every consumer calls them. Each
+ * uses smootherstep, whose first *and* second derivatives vanish at both ends,
+ * so a branch change can never produce a velocity step either.
+ *
+ *   P1  0.0 - 3.0   baseline distributed field   formation 0
+ *   P2  3.0 - 7.0   character emergence          formation rising
+ *   P3  7.0 - 10.5  readable macro character     formation reaches 1 at 9.5
+ *   P4 10.5 - 13.5  central contraction          extent 1 -> 0.55
+ *   P5 13.5 - 18.0  release to baseline          formation -> 0, loops cleanly
  */
 const P1 = 0.0
 const P2 = 3.0
@@ -26,19 +29,21 @@ const P4 = 10.5
 const P5 = 13.5
 const END = DURATION
 
+/** Formation is fully arrived here; used to bake target assignment. */
+export const PEAK_TIME = 9.5
+
 export const PHASES = [
   { index: 0, name: 'baseline field', start: P1, end: P2 },
-  { index: 1, name: 'S emergence', start: P2, end: P3 },
-  { index: 2, name: 'capital S', start: P3, end: P4 },
+  { index: 1, name: 'emergence', start: P2, end: P3 },
+  { index: 2, name: 'macro character', start: P3, end: P4 },
   { index: 3, name: 'contraction', start: P4, end: P5 },
   { index: 4, name: 'release', start: P5, end: END },
 ]
 
-/** Phase starts, so [Next State] can step through the sequence. */
 export const CUE_POINTS = [P1, P2, P3, P4, P5]
 
-/** Smootherstep: zero first *and* second derivative at both ends. */
-function smoother(t: number): number {
+/** Quintic smootherstep: zero first AND second derivative at both ends. */
+export function smoother(t: number): number {
   const x = t < 0 ? 0 : t > 1 ? 1 : t
   return x * x * x * (x * (x * 6 - 15) + 10)
 }
@@ -48,24 +53,46 @@ function ease(t: number, t0: number, t1: number, a: number, b: number): number {
   return lerp(a, b, smoother(span(t, t0, t1)))
 }
 
-/* ---------------------------------------------------------------------------
- * Rate functions, integrated once at construction so quantities that must
- * accumulate (drift distance, noise time, wobble phase) stay exact for any t
- * without frame-to-frame state.
- * ------------------------------------------------------------------------- */
+/* --- shared continuous curves --------------------------------------------
+ * Single definitions, called by both the rate integration and evaluate(), so
+ * the two can never disagree about the state at a given instant.
+ * ------------------------------------------------------------------------ */
 
-/** Gentle tempo curve — the piece breathes rather than accelerating hard. */
-function tempo(t: number): number {
-  if (t < P2) return ease(t, P1, P2, 0.85, 1.0)
-  if (t < P3) return ease(t, P2, P3, 1.0, 1.15)
-  if (t < P4) return ease(t, P3, P4, 1.15, 1.0)
-  if (t < P5) return ease(t, P4, P5, 1.0, 1.2)
-  return ease(t, P5, END, 1.2, 0.85)
+const RELEASE_START = 13.9
+
+/** Master formation, 0..1. Zero at both ends of the cycle so the loop is seamless. */
+export function formationAt(t: number): number {
+  if (t < P2) return 0
+  if (t < PEAK_TIME) return ease(t, P2, PEAK_TIME, 0, 1)
+  if (t < RELEASE_START) return 1
+  return ease(t, RELEASE_START, END, 1, 0)
 }
 
-const driftRate = (t: number, c: AnimationConfig): number => c.driftSpeed * tempo(t)
-const warpRate = (t: number): number => 0.05 * tempo(t)
-const wobbleRate = (t: number): number => 0.34 * tempo(t)
+/** Character extent, contracting through phase 4 and relaxing back by the loop point. */
+export function extentAt(t: number): number {
+  if (t < P4) return 1
+  if (t < P5) return ease(t, P4, P5, 1, 0.55)
+  return ease(t, P5, END, 0.55, 1)
+}
+
+/** Gentle tempo curve — the piece breathes rather than accelerating hard. */
+function tempoAt(t: number): number {
+  if (t < P2) return ease(t, P1, P2, 0.85, 1.0)
+  if (t < P3) return ease(t, P2, P3, 1.0, 1.1)
+  if (t < P4) return ease(t, P3, P4, 1.1, 1.0)
+  if (t < P5) return ease(t, P4, P5, 1.0, 1.1)
+  return ease(t, P5, END, 1.1, 0.85)
+}
+
+/**
+ * Drift eases down as the character forms and back up as it releases — smoothly,
+ * never stopped in one frame, and never fully stopped: a little residual travel
+ * keeps the macro character alive at peak.
+ */
+const driftRate = (t: number, c: AnimationConfig): number =>
+  c.driftSpeed * tempoAt(t) * lerp(1, 0.12, formationAt(t))
+
+const warpRate = (t: number): number => 0.05 * tempoAt(t) * lerp(1, 0.55, formationAt(t))
 
 interface Track {
   values: Float32Array
@@ -104,7 +131,6 @@ export class Timeline {
 
   private drift!: Track
   private warp!: Track
-  private wobble!: Track
   private config: AnimationConfig
 
   constructor(config: AnimationConfig) {
@@ -116,13 +142,26 @@ export class Timeline {
     this.config = config
     this.drift = integrate((t) => driftRate(t, config))
     this.warp = integrate(warpRate)
-    this.wobble = integrate(wobbleRate)
   }
 
   /** Wrap an absolute time into the cycle while keeping accumulators monotonic. */
   private accumulate(track: Track, absolute: number): number {
     const loops = Math.floor(absolute / END)
     return loops * track.total + sampleTrack(track, absolute - loops * END)
+  }
+
+  /**
+   * Drift offset at a given cycle time. Target assignment bakes the value at
+   * PEAK_TIME so travel is shortest exactly where the character is readable.
+   */
+  driftAt(cycleTime: number): { x: number; y: number } {
+    const dist = sampleTrack(this.drift, cycleTime)
+    const angle = this.driftAngleAt(cycleTime)
+    return { x: Math.cos(angle) * dist, y: Math.sin(angle) * dist }
+  }
+
+  private driftAngleAt(cycleTime: number): number {
+    return this.config.driftAngle + Math.sin(sampleTrack(this.warp, cycleTime) * 1.4) * 0.16
   }
 
   evaluate(absoluteTime: number, layout: CompositionLayout, out: AnimationState): AnimationState {
@@ -135,61 +174,26 @@ export class Timeline {
     out.phase = p.index
     out.phaseName = p.name
 
-    /* --- formation -------------------------------------------------------
-       One continuous curve across the whole cycle. Each branch is written so
-       its value agrees with its neighbour at the boundary — a piecewise
-       definition whose pieces merely *look* adjacent will step by a fraction on
-       the boundary frame, which is visible as a flicker when scrubbing. */
-    let formation: number
-    if (t < P2) {
-      formation = 0
-    } else if (t < P3) {
-      // Phase 2 lands at the "broad emergence" character: the S is readable as
-      // a flow but the field has not yet gathered into it.
-      formation = ease(t, P2, P3, 0, 0.6)
-    } else if (t < P5) {
-      formation = ease(t, P3, P3 + 2.5, 0.6, 1)
-    } else {
-      formation = ease(t, P5 + 0.4, END, 1, 0)
-    }
+    const formation = formationAt(t)
+    const extent = extentAt(t)
     out.formation = formation
+    out.extent = extent
 
-    /* --- extent ----------------------------------------------------------
-       Phase 4 contracts the S toward the centre without changing its shape:
-       the same curve, smaller. The compression influence shrinks with it, so
-       the surrounding field relaxes back to baseline spacing on its own.
-       Returns to 1 by the loop point, where formation is 0 and it is unobservable. */
-    const extent =
-      t < P4
-        ? 1.0
-        : t < P5
-          ? ease(t, P4, P5 - 0.2, 1.0, 0.42)
-          : ease(t, P5, END, 0.42, 1.0)
+    /* --- easing channels ---------------------------------------------------
+       Each property is eased across its own sub-interval of formation, so the
+       character becomes legible through coordinated movement before any glyph
+       has finished growing or brightening. */
+    out.waveDelay = c.waveDelay
+    out.posSpan[0] = 0.0
+    out.posSpan[1] = 1.0
+    out.rotSpan[0] = 0.05
+    out.rotSpan[1] = 0.9
+    out.scaleSpan[0] = 0.2
+    out.scaleSpan[1] = 1.0
+    out.brightSpan[0] = 0.3
+    out.brightSpan[1] = 1.0
 
-    const wobblePhase = this.accumulate(this.wobble, absoluteTime)
-    out.wobblePhase = wobblePhase
-
-    // Slow organic breathing so the letter is never mechanically static.
-    const breathe = Math.sin(wobblePhase * 0.62) * 0.5 + Math.sin(wobblePhase * 0.27) * 0.5
-    out.shapeScale = layout.shapeScale * extent * (1 + breathe * 0.035)
-    out.shapeStretchX = layout.shapeStretchX * (1 + Math.sin(wobblePhase * 0.41) * 0.04)
-    out.shapeStretchY = layout.shapeStretchY * (1 + Math.cos(wobblePhase * 0.33) * 0.03)
-    out.shapeRot = layout.shapeAxis + Math.sin(wobblePhase * 0.21) * 0.05
-    out.centerX = layout.centerX + Math.sin(wobblePhase * 0.19) * layout.view.width * 0.012
-    out.centerY = layout.centerY + Math.cos(wobblePhase * 0.24) * layout.view.height * 0.012
-    out.wobble = layout.shapeScale * 0.055 * formation
-
-    /* --- density / hierarchy --------------------------------------------- */
-    // Compression rises with formation and lifts slightly through the
-    // contraction, where the lanes gather but must still stay separate. The
-    // lift eases back out over the release rather than snapping at P5.
-    const compressLift =
-      t < P4 ? 1.0 : t < P5 ? ease(t, P4, P5, 1.0, 1.12) : ease(t, P5, END, 1.12, 1.0)
-    out.compress = c.compress * compressLift
-    out.sigma = c.sigma * lerp(1.0, extent, 0.7)
-    out.band = c.band * lerp(1.0, extent, 0.45)
-
-    /* --- motion ----------------------------------------------------------- */
+    /* --- motion ------------------------------------------------------------ */
     const warpTime = this.accumulate(this.warp, absoluteTime)
     const angle = c.driftAngle + Math.sin(warpTime * 1.4) * 0.16
     out.driftDirX = Math.cos(angle)
@@ -199,30 +203,31 @@ export class Timeline {
     out.driftY = out.driftDirY * out.driftDist
 
     out.warpTime = warpTime
-    out.warpAmp = c.warpAmp * lerp(1.0, 0.72, formation)
+    out.warpAmp = c.warpAmp * lerp(1, 0.7, formation)
     out.warpScale = c.warpScale
     out.curlScale = c.curlScale
-    out.curlAmp = c.curlAmp * tempo(t)
-    out.flowAlong = c.flowAlong
+    // Residual churn stays alive at peak, just quieter.
+    out.curlAmp = c.curlAmp * tempoAt(t) * lerp(1, 0.35, formation)
 
-    /* --- glyph appearance -------------------------------------------------- */
+    /* --- glyph appearance ---------------------------------------------------
+       The contraction shrinks target spacing by `extent`, so hero size follows
+       most of the way down; letting it stay put would pile the glyphs up. */
     out.glyphSize = c.glyphSize
-    out.heroScale = lerp(1.0, c.heroScale, formation)
+    out.heroScale = c.heroScale * lerp(1, extent, 0.8)
     out.sizeVariance = c.sizeVariance
     out.alignBase = c.alignBase
     out.alignHero = c.alignHero
-    out.rotChaos = c.rotChaos * lerp(1.0, 0.82, formation)
+    out.rotChaos = c.rotChaos * lerp(1, 0.82, formation)
     out.rotJitter = c.rotJitter
     out.maxTilt = c.maxTilt
-    out.dimLevel = lerp(1.0, c.dimLevel, formation)
+    out.dimLevel = lerp(1, c.dimLevel, formation)
     out.brightness = c.brightness
     out.brightVariance = c.brightVariance
+    out.heroBrightness = c.heroBrightness
     out.opacity = c.opacity
 
-    // Crisp throughout: the references show no smear or trails.
-    out.smear = c.smear
-    out.trail = c.trail
-
+    // Unused by the field itself but read by the debug overlay.
+    void layout
     return out
   }
 

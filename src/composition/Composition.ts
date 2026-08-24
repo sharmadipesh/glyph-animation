@@ -29,19 +29,13 @@ export interface CompositionLayout {
   view: Rect
   /** Rect the glyph lattice tiles, always larger than `view`. */
   domain: Rect
-  /**
-   * Scale of the capital-S centreline. The curve spans 2.0 units in shape
-   * space, so world height = 2 * shapeScale * shapeStretchY.
-   */
-  shapeScale: number
-  /** Non-uniform stretch applied in shape space, before the world transform. */
-  shapeStretchX: number
-  shapeStretchY: number
-  /** Centre of the macro form, world units. */
+  /** World height the macro character's ink should occupy. */
+  charHeight: number
+  /** Hard cap on the character's world width; it scales down rather than overflow. */
+  charMaxWidth: number
+  /** Centre of the macro character, world units. */
   centerX: number
   centerY: number
-  /** Resting orientation of the form (radians). */
-  shapeAxis: number
   /** Extra multiplier on instance count so density survives the area change. */
   countScale: number
 }
@@ -76,40 +70,35 @@ export function buildLayout(aspect: AspectKey, overscan: number): CompositionLay
   const domain = makeRect(0, 0, viewW * (1 + overX * 2), viewH * (1 + overY * 2))
 
   if (landscape) {
-    // Landscape is a recomposition, not a crop: the S keeps close to its
-    // natural proportions and the extra width goes to the surrounding field,
-    // which spreads outward past both edges. It sits shorter than in portrait
-    // so the breathing wobble never pushes the upper lobe off the top edge.
+    // Landscape is a recomposition, not a crop: the character keeps close to
+    // its natural proportions and the extra width goes to the surrounding
+    // field, which spreads outward past both edges. It sits shorter than in
+    // portrait so a wide grapheme still has air either side.
     return {
       aspect,
       ratio,
       view,
       domain,
-      shapeScale: (viewH * 0.70) / 2,
-      shapeStretchX: 1.2,
-      shapeStretchY: 1.0,
+      charHeight: viewH * 0.72,
+      charMaxWidth: viewW * 0.5,
       centerX: viewW * -0.01,
       centerY: viewH * 0.005,
-      shapeAxis: 0,
       countScale: 1.0,
     }
   }
 
-  // Portrait is the primary reference. At full formation the S stands about
-  // 68% of frame height and its widest sections reach roughly 76% of frame
-  // width, leaving background glyphs on all four sides with both lobes
-  // uncropped. The centreline spans 2.0 units in shape space, hence the /2.
+  // Portrait is the primary composition. The character stands about 68% of
+  // frame height, its widest sections are capped at 86% of frame width, and
+  // background glyphs remain on all four sides with nothing cropped.
   return {
     aspect,
     ratio,
     view,
     domain,
-    shapeScale: (viewH * 0.68) / 2,
-    shapeStretchX: 1.12,
-    shapeStretchY: 1.0,
+    charHeight: viewH * 0.68,
+    charMaxWidth: viewW * 0.86,
     centerX: viewW * 0.005,
     centerY: viewH * 0.005,
-    shapeAxis: 0,
     countScale: 1.0,
   }
 }

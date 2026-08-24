@@ -1,37 +1,36 @@
-import { CURVE_SAMPLES } from '../animation/ShapeField'
-
 /**
  * The glyph shader.
  *
- * All per-instance state is computed here from (aBase, aRand, uniforms). The CPU
- * never touches a glyph after the lattice is built, so renderAtTime(t) is exact
- * and the whole field costs one draw call.
+ * All per-instance state is computed here from (aBase, aRand, aTarget, aForm,
+ * uniforms). The CPU never touches a glyph per frame, so the whole field is one
+ * draw call and renderAtTime(t) is exact.
  *
  * Pipeline per glyph:
  *
- *   base lattice   -> + diagonal drift, wrapped on the domain torus
- *                  -> slow coherent domain warp (small: spacing must survive)
- *                  -> nearest point on the capital-S centreline
- *                  -> MONOTONIC lateral compression (never a collapse)
- *                  -> hero = exp(-d'^2 / band^2)  -> scale / brightness / align
- *                  -> flow = drift + S tangent + curl  -> rotation
+ *   base lattice  -> + diagonal drift, wrapped on the domain torus
+ *                 -> slow coherent domain warp (small: spacing must survive)
+ *                 -> toroidal shortest path toward its macro-character target
+ *                 -> position / rotation / scale / brightness each on their own
+ *                    remapped, C2-continuous easing channel
  *
- * The centreline arrives as a world-space polyline in `uCurve`, rebuilt each
- * frame by SCurve in ShapeField.ts, which is also the CPU twin used by the
- * debug overlays.
+ * The character is never revealed by a size jump: position leads, rotation
+ * follows, scale arrives late and brightness later still, so the letter is
+ * legible from coordinated movement before any glyph has finished growing.
  */
 
 export const GLYPH_VERT = /* glsl */ `
 precision highp float;
 
-#define CURVE_N ${CURVE_SAMPLES}
 #define TAU 6.283185307179586
+#define PI  3.141592653589793
 #define HALF_PI 1.5707963267948966
 
 in vec3 position;
 in vec2 uv;
 in vec2 aBase;
 in vec4 aRand;
+in vec2 aTarget;
+in vec4 aForm;      // x weight, y stroke angle, z target scale, w wave phase
 
 uniform float uTime;
 uniform vec2  uDomainMin;
@@ -39,18 +38,18 @@ uniform vec2  uDomainSize;
 uniform vec2  uDrift;
 uniform vec2  uDriftDir;
 
-uniform sampler2D uCurve;
 uniform float uFormation;
-uniform float uCompress;
-uniform float uSigma;
-uniform float uBand;
+uniform float uWaveDelay;
+uniform vec2  uCharCenter;
+uniform float uExtent;
+uniform vec4  uPosSpan;    // xy = position channel span, zw = rotation span
+uniform vec4  uScaleSpan;  // xy = scale channel span, zw = brightness span
 
 uniform float uWarpAmp;
 uniform float uWarpScale;
 uniform float uWarpTime;
 uniform float uCurlAmp;
 uniform float uCurlScale;
-uniform float uFlowAlong;
 
 uniform float uBaseSize;
 uniform float uHeroScale;
@@ -64,8 +63,8 @@ uniform float uMaxTilt;
 uniform float uDimLevel;
 uniform float uBrightness;
 uniform float uBrightVar;
+uniform float uHeroBright;
 uniform float uOpacity;
-uniform float uSmear;
 uniform float uPxPerUnit;
 uniform float uDilateRef;
 uniform float uGlyphAspect;
@@ -109,142 +108,98 @@ float snoise(vec2 v) {
 
 mat2 rot2(float a){ float s = sin(a), c = cos(a); return mat2(c, -s, s, c); }
 
-/**
- * Nearest point on the S centreline.
- * Returns (signed lateral offset, arclength 0..1, tangent.xy).
- * Exact twin of SCurve.nearest() on the CPU.
- */
-vec4 nearestOnCurve(vec2 q) {
-  float best = 1e9;
-  float bd = 0.0, bs = 0.0;
-  vec2  bt = vec2(0.0, 1.0);
-
-  vec2 a = texelFetch(uCurve, ivec2(0, 0), 0).xy;
-  for (int i = 1; i < CURVE_N; i++) {
-    vec2 b = texelFetch(uCurve, ivec2(i, 0), 0).xy;
-    vec2 ab = b - a;
-    float l2 = max(dot(ab, ab), 1e-9);
-    float h = clamp(dot(q - a, ab) / l2, 0.0, 1.0);
-    vec2 diff = q - (a + ab * h);
-    float dist2 = dot(diff, diff);
-    if (dist2 < best) {
-      best = dist2;
-      vec2 t = ab * inversesqrt(l2);
-      bt = t;
-      bd = dot(diff, vec2(-t.y, t.x));
-      bs = (float(i - 1) + h) / float(CURVE_N - 1);
-    }
-    a = b;
-  }
-  return vec4(bd, bs, bt);
+/** Quintic smootherstep: zero first AND second derivative at both ends. */
+float smoother(float x) {
+  x = clamp(x, 0.0, 1.0);
+  return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
 }
 
-/** Fade the influence at the open terminals so the S ends cleanly. */
-float endTaper(float s) {
-  return min(smoothstep(0.0, 0.05, s), smoothstep(1.0, 0.95, s)) * 0.85 + 0.15;
+/** Remap a sub-interval of the master formation, then ease it independently. */
+float channel(float f, float lo, float hi) {
+  return smoother((f - lo) / max(hi - lo, 1e-4));
 }
 
 void main() {
   /* 1. lattice position + diagonal drift, wrapped on the torus. The lattice
         tiles the domain exactly, so mod() wraps seamlessly. */
-  vec2 p = uDomainMin + mod(aBase + uDrift - uDomainMin, uDomainSize);
+  vec2 pField = uDomainMin + mod(aBase + uDrift - uDomainMin, uDomainSize);
 
   /* 2. slow coherent domain warp. Deliberately small: the baseline field has to
         stay evenly spaced, so this bends the field rather than stirring it. */
   vec2 warp = vec2(
-    snoise(vec2(p.x * uWarpScale + uWarpTime,       p.y * uWarpScale + uSeed)),
-    snoise(vec2(p.x * uWarpScale - uWarpTime * 0.8, p.y * uWarpScale + uSeed + 31.7))
+    snoise(vec2(pField.x * uWarpScale + uWarpTime,       pField.y * uWarpScale + uSeed)),
+    snoise(vec2(pField.x * uWarpScale - uWarpTime * 0.8, pField.y * uWarpScale + uSeed + 31.7))
   ) * uWarpAmp;
-  p += warp;
+  pField += warp;
 
-  /* 3. project onto the capital-S centreline. */
-  vec4 nc = nearestOnCurve(p);
-  float d = nc.x;
-  float s = nc.y;
-  vec2  tang = nc.zw;
-  vec2  norm = vec2(-tang.y, tang.x);
+  /* 3. formation channels.
+        A small per-instance delay, driven by where the glyph sits in the
+        character rather than by chance, makes the letter assemble as one
+        coordinated sweep instead of a scatter of independent particles. */
+  float delay  = aForm.w * uWaveDelay;
+  float fLocal = clamp((uFormation - delay) / max(1.0 - uWaveDelay, 1e-3), 0.0, 1.0);
 
-  /* 4. lateral compression.
-        Strictly monotonic in d, so neighbouring glyphs keep their order and
-        their spacing: the derivative at the centreline is (1 - k) and never
-        reaches zero. This is a coordinate warp, not an attractor — several
-        lattice lanes stay several lanes instead of piling onto one contour. */
-  float k = uCompress * uFormation * endTaper(s);
-  float g = exp(-(d * d) / (uSigma * uSigma));
-  float d2 = d * (1.0 - k * g);
-  vec2  p2 = p + norm * (d2 - d);
+  float w      = aForm.x;
+  float fPos   = channel(fLocal, uPosSpan.x,   uPosSpan.y)   * w;
+  float fRot   = channel(fLocal, uPosSpan.z,   uPosSpan.w)   * w;
+  float fScale = channel(fLocal, uScaleSpan.x, uScaleSpan.y) * w;
+  float fBri   = channel(fLocal, uScaleSpan.z, uScaleSpan.w) * w;
 
-  /* 5. hierarchy weight. */
-  float hb = d2 / max(uBand, 1e-4);
-  float hero = exp(-hb * hb) * uFormation * endTaper(s);
+  /* 4. travel to the target along the shortest wrapped route. Without this a
+        glyph near one edge would sprint across the whole frame to reach a
+        target just past the opposite edge. */
+  // The contraction scales the character about its centre rather than
+  // regenerating targets, which keeps the phase-4 move continuous.
+  vec2 target = uCharCenter + (aTarget - uCharCenter) * uExtent;
+  vec2 delta = target - pField;
+  delta -= uDomainSize * floor(delta / uDomainSize + 0.5);
+  vec2 p = pField + delta * fPos;
 
-  /* 6. flow field -> glyph orientation. */
+  /* 5. flow field, used for the resting orientation of unassigned glyphs. */
   float ce = 0.08;
-  float c1 = snoise(vec2(p2.x * uCurlScale + uWarpTime * 0.5, p2.y * uCurlScale + ce + uSeed * 0.3));
-  float c2 = snoise(vec2(p2.x * uCurlScale + uWarpTime * 0.5, p2.y * uCurlScale - ce + uSeed * 0.3));
-  float c3 = snoise(vec2(p2.x * uCurlScale + ce + uWarpTime * 0.5, p2.y * uCurlScale + uSeed * 0.3));
-  float c4 = snoise(vec2(p2.x * uCurlScale - ce + uWarpTime * 0.5, p2.y * uCurlScale + uSeed * 0.3));
+  float c1 = snoise(vec2(p.x * uCurlScale + uWarpTime * 0.5, p.y * uCurlScale + ce + uSeed * 0.3));
+  float c2 = snoise(vec2(p.x * uCurlScale + uWarpTime * 0.5, p.y * uCurlScale - ce + uSeed * 0.3));
+  float c3 = snoise(vec2(p.x * uCurlScale + ce + uWarpTime * 0.5, p.y * uCurlScale + uSeed * 0.3));
+  float c4 = snoise(vec2(p.x * uCurlScale - ce + uWarpTime * 0.5, p.y * uCurlScale + uSeed * 0.3));
   vec2 curl = vec2(c1 - c2, -(c3 - c4)) / (2.0 * ce);
+  vec2 flow = uDriftDir + curl * uCurlAmp;
 
-  vec2 flow = uDriftDir + tang * uFlowAlong * hero + curl * uCurlAmp;
-
-  /* 7. rotation.
-        Resting orientation comes from a smooth spatial noise so neighbours
-        agree — the references show a coherent directional field, not particles
-        spinning independently. Hero glyphs rotate toward the S tangent, but
-        only partially, and a small deterministic jitter keeps them from
-        locking into a single angle. Directions are blended as vectors, never
-        as angles, so there is no wrap discontinuity. */
-  float restAngle = snoise(vec2(p.x * uRotFieldScale + uSeed, p.y * uRotFieldScale - uSeed))
-                  * uRotChaos;
+  /* 6. resting orientation from a smooth spatial noise so neighbours agree —
+        the field must read as a coherent surface, not as spinning particles. */
+  float restAngle = snoise(vec2(pField.x * uRotFieldScale + uSeed,
+                                pField.y * uRotFieldScale - uSeed)) * uRotChaos;
   vec2 restDir = vec2(-sin(restAngle), cos(restAngle));
   vec2 flowDir = normalize(flow + vec2(1e-6, 0.0));
-  vec2 tangDir = tang;
-  // Keep the tangent pointing the same way as the resting direction so the
-  // glyph never flips 180 degrees as hero rises.
-  tangDir *= (dot(tangDir, restDir) < 0.0) ? -1.0 : 1.0;
-
-  vec2 target = normalize(mix(flowDir, tangDir, hero));
-  float alignAmt = clamp(mix(uAlignBase, uAlignHero, hero), 0.0, 1.0);
-  vec2 blended = mix(restDir, target, alignAmt);
-  vec2 dir = length(blended) < 1e-3 ? target : normalize(blended);
+  vec2 blended = mix(restDir, flowDir, clamp(uAlignBase, 0.0, 1.0));
+  vec2 dir = length(blended) < 1e-3 ? restDir : normalize(blended);
 
   float ang = atan(dir.y, dir.x) - HALF_PI;
   ang += (aRand.w - 0.5) * uRotJitter;
-
-  // The glyph has 180-degree rotational symmetry, so fold the angle into
-  // (-90, 90] first — that costs nothing visually — then clamp the tilt. Where
-  // the S waist runs horizontal, unclamped tangent alignment would lay every
-  // hero glyph on its side and it would stop reading as a letter. Clamping
-  // keeps the flow legible as flow.
-  ang = mod(ang + HALF_PI, 3.14159265) - HALF_PI;
   ang = clamp(ang, -uMaxTilt, uMaxTilt);
 
-  /* 8. scale. Restrained variation so every glyph stays legible, with a
-        moderate hero lift — the form is carried by compression and alignment,
-        not by inflating a few glyphs. */
-  float sv = mix(1.0 - uSizeVar, 1.0 + uSizeVar, aRand.x);
-  float size = uBaseSize * sv * mix(1.0, uHeroScale, hero);
+  /* 7. rotate toward the stroke angle by the SHORTEST angular difference, so a
+        glyph never spins the long way round to reach an equivalent pose. */
+  float wanted = clamp(aForm.y * uAlignHero, -uMaxTilt, uMaxTilt);
+  float dAng = wanted - ang;
+  dAng -= TAU * floor(dAng / TAU + 0.5);
+  ang += dAng * fRot;
 
-  /* 9. brightness. Restrained: the references are near-uniform off-white, with
-        hierarchy carried mostly by size and density. */
-  float br = mix(uDimLevel, 1.0, hero);
+  /* 8. scale. Restrained variation so every glyph stays legible, and the hero
+        lift arrives late and smoothly — never through a threshold. */
+  float sv = mix(1.0 - uSizeVar, 1.0 + uSizeVar, aRand.x);
+  float heroTarget = mix(1.0, uHeroScale * aForm.z, fScale);
+  float size = uBaseSize * sv * heroTarget;
+
+  /* 9. brightness. Subtler than scale and later in the sequence, so the letter
+        resolves rather than flashing white. */
+  float br = mix(uDimLevel, uHeroBright, fBri);
   br *= mix(1.0 - uBrightVar, 1.0 + uBrightVar, aRand.y);
   br *= uBrightness;
 
-  /* 10. quad expansion, plus an optional directional smear (off by default). */
+  /* 10. quad expansion. */
   vec2 corner = position.xy * vec2(uGlyphAspect, 1.0) * size;
   corner = rot2(ang) * corner;
-
-  float sm = uSmear * clamp(length(flow) * 0.5, 0.0, 3.0) * hero;
-  if (sm > 0.001) {
-    vec2 sdir = flowDir;
-    vec2 sperp = vec2(-sdir.y, sdir.x);
-    corner = sdir * (dot(corner, sdir) * (1.0 + sm)) + sperp * dot(corner, sperp);
-    br *= 1.0 / (1.0 + sm * 0.55);
-  }
-
-  vec2 world = p2 + corner;
+  vec2 world = p + corner;
 
   // Sub-pixel glyphs thin out and flicker; nudge the SDF threshold outward as
   // they shrink so the field stays legible at export resolution.

@@ -1,8 +1,5 @@
 import type { AnimationState } from '../animation/AnimationState'
-import type { DensityParams, DensitySample } from '../animation/DensityField'
-import { createDensitySample, densityAt, sampleDensity } from '../animation/DensityField'
-import { CURVE_SAMPLES, type SCurve, type WarpParams } from '../animation/ShapeField'
-import { flowAt, type FlowParams } from '../animation/VectorField'
+import type { CharacterFieldResult } from '../animation/CharacterField'
 import type { CompositionLayout } from '../composition/Composition'
 import { CSS } from '../config/palette'
 
@@ -15,11 +12,11 @@ export interface OverlayFlags {
 /**
  * Development-only visualisations, drawn on a 2D canvas above the WebGL frame.
  *
- * They read the same SCurve instance the renderer uploads to the GPU and the
- * same CPU twins of the shader's maths (DensityField / VectorField), so what is
- * drawn is the field actually being rendered, not a stand-in. Never enabled in
- * a final render: main.ts hides the overlay canvas in render mode and the
- * exporter captures the WebGL canvas only.
+ * The macro form is now an explicit set of target points rather than an
+ * implicit field, so the overlay draws the very data the shader consumes:
+ * the same target positions, angles and scales the instances are travelling
+ * toward. Never enabled in a final render — main.ts hides the overlay canvas in
+ * render mode and the exporter captures the WebGL canvas only.
  */
 export class DebugOverlay {
   private canvas: HTMLCanvasElement
@@ -44,41 +41,21 @@ export class DebugOverlay {
   draw(
     state: AnimationState,
     layout: CompositionLayout,
-    curve: SCurve,
+    character: CharacterFieldResult | null,
     flags: OverlayFlags,
-    seedValue: number,
   ): void {
     this.clear()
     if (!flags.vectorField && !flags.contour && !flags.density) return
+    if (!character) return
 
-    const wp: WarpParams = {
-      amp: state.warpAmp,
-      scale: state.warpScale,
-      time: state.warpTime,
-      seed: seedValue,
-    }
-    const dp: DensityParams = {
-      compress: state.compress,
-      sigma: state.sigma,
-      band: state.band,
-      formation: state.formation,
-    }
-    const fl: FlowParams = {
-      driftX: state.driftDirX,
-      driftY: state.driftDirY,
-      flowAlong: state.flowAlong,
-      curlAmp: state.curlAmp,
-      curlScale: state.curlScale,
-      curlTime: state.warpTime,
-      seed: seedValue,
-    }
+    const extent = state.extent
+    const cx = layout.centerX
+    const cy = layout.centerY
 
-    if (flags.density) this.drawDensity(layout, curve, wp, dp)
-    if (flags.contour) this.drawCentreline(layout, curve, state)
-    if (flags.vectorField) this.drawVectors(layout, curve, wp, dp, fl)
+    if (flags.density) this.drawTargets(layout, character, state, cx, cy, extent)
+    if (flags.contour) this.drawBounds(layout, character, cx, cy, extent)
+    if (flags.vectorField) this.drawAngles(layout, character, state, cx, cy, extent)
   }
-
-  /* --- projection --------------------------------------------------------- */
 
   private sx(x: number, layout: CompositionLayout): number {
     return ((x - layout.view.minX) / layout.view.width) * this.canvas.width
@@ -88,108 +65,70 @@ export class DebugOverlay {
     return (1 - (y - layout.view.minY) / layout.view.height) * this.canvas.height
   }
 
-  /* --- density: compression lift + hero band -------------------------------- */
-
-  private drawDensity(
+  /** Target points, sized by their scale factor and faded by formation. */
+  private drawTargets(
     layout: CompositionLayout,
-    curve: SCurve,
-    wp: WarpParams,
-    dp: DensityParams,
+    character: CharacterFieldResult,
+    state: AnimationState,
+    cx: number,
+    cy: number,
+    extent: number,
   ): void {
-    const cols = 88
-    const rows = Math.round((cols * layout.view.height) / layout.view.width)
-    const cw = this.canvas.width / cols + 1
-    const chh = this.canvas.height / rows + 1
-    const s: DensitySample = createDensitySample()
-
-    for (let j = 0; j < rows; j++) {
-      for (let i = 0; i < cols; i++) {
-        const x = layout.view.minX + ((i + 0.5) / cols) * layout.view.width
-        const y = layout.view.minY + ((j + 0.5) / rows) * layout.view.height
-        sampleDensity(x, y, curve, wp, dp, s)
-        const lift = densityAt(s.d, dp)
-        if (lift < 0.02 && s.hero < 0.02) continue
-        this.ctx.fillStyle =
-          s.hero > 0.05
-            ? `rgba(255,96,40,${Math.min(s.hero, 1) * 0.5})`
-            : `rgba(60,140,255,${lift * 0.42})`
-        this.ctx.fillRect(this.sx(x, layout) - cw / 2, this.sy(y, layout) - chh / 2, cw, chh)
-      }
+    const alpha = 0.25 + state.formation * 0.6
+    for (const t of character.targets) {
+      const x = this.sx(cx + (t.x - cx) * extent, layout)
+      const y = this.sy(cy + (t.y - cy) * extent, layout)
+      const r = 1.5 + t.scale * 2
+      this.ctx.fillStyle = `rgba(255,96,40,${alpha})`
+      this.ctx.beginPath()
+      this.ctx.arc(x, y, r, 0, Math.PI * 2)
+      this.ctx.fill()
     }
   }
 
-  /* --- the S centreline itself ---------------------------------------------- */
-
-  private drawCentreline(
+  /** The character's world ink bounds. */
+  private drawBounds(
     layout: CompositionLayout,
-    curve: SCurve,
-    state: AnimationState,
+    character: CharacterFieldResult,
+    cx: number,
+    cy: number,
+    extent: number,
   ): void {
+    const b = character.bounds
+    const x0 = this.sx(cx + (b.minX - cx) * extent, layout)
+    const x1 = this.sx(cx + (b.maxX - cx) * extent, layout)
+    const y0 = this.sy(cy + (b.maxY - cy) * extent, layout)
+    const y1 = this.sy(cy + (b.minY - cy) * extent, layout)
     this.ctx.strokeStyle = CSS.peak
-    this.ctx.lineWidth = 1.4
-    this.ctx.globalAlpha = 0.35 + state.formation * 0.65
-    this.ctx.beginPath()
-    for (let i = 0; i < CURVE_SAMPLES; i++) {
-      const x = this.sx(curve.data[i * 4], layout)
-      const y = this.sy(curve.data[i * 4 + 1], layout)
-      if (i === 0) this.ctx.moveTo(x, y)
-      else this.ctx.lineTo(x, y)
-    }
-    this.ctx.stroke()
-
-    // Band edges: where the hero weight falls to 1/e.
+    this.ctx.globalAlpha = 0.5
     this.ctx.lineWidth = 1
-    this.ctx.globalAlpha *= 0.4
-    for (const side of [1, -1]) {
-      this.ctx.beginPath()
-      for (let i = 0; i < CURVE_SAMPLES; i++) {
-        const nx = -curve.data[i * 4 + 3]
-        const ny = curve.data[i * 4 + 2]
-        const x = this.sx(curve.data[i * 4] + nx * state.band * side, layout)
-        const y = this.sy(curve.data[i * 4 + 1] + ny * state.band * side, layout)
-        if (i === 0) this.ctx.moveTo(x, y)
-        else this.ctx.lineTo(x, y)
-      }
-      this.ctx.stroke()
-    }
+    this.ctx.strokeRect(x0, y0, x1 - x0, y1 - y0)
     this.ctx.globalAlpha = 1
   }
 
-  /* --- vector field ---------------------------------------------------------- */
-
-  private drawVectors(
+  /** Per-target stroke direction, as the shader will apply it. */
+  private drawAngles(
     layout: CompositionLayout,
-    curve: SCurve,
-    wp: WarpParams,
-    dp: DensityParams,
-    fl: FlowParams,
+    character: CharacterFieldResult,
+    state: AnimationState,
+    cx: number,
+    cy: number,
+    extent: number,
   ): void {
-    const cols = 26
-    const rows = Math.round((cols * layout.view.height) / layout.view.width)
-    const s: DensitySample = createDensitySample()
-    const flow = { x: 0, y: 0 }
-    const len = (this.canvas.width / cols) * 0.4
-
+    const len = 9
     this.ctx.lineWidth = 1
-    for (let j = 0; j < rows; j++) {
-      for (let i = 0; i < cols; i++) {
-        const x = layout.view.minX + ((i + 0.5) / cols) * layout.view.width
-        const y = layout.view.minY + ((j + 0.5) / rows) * layout.view.height
-        sampleDensity(x, y, curve, wp, dp, s)
-        flowAt(s, fl, flow)
-        const m = Math.hypot(flow.x, flow.y) || 1
-        const px = this.sx(s.px, layout)
-        const py = this.sy(s.py, layout)
-        const dx = (flow.x / m) * len
-        const dy = (-flow.y / m) * len
-        this.ctx.strokeStyle = `rgba(120,220,160,${0.25 + s.hero * 0.6})`
-        this.ctx.beginPath()
-        this.ctx.moveTo(px, py)
-        this.ctx.lineTo(px + dx, py + dy)
-        this.ctx.stroke()
-        this.ctx.fillStyle = `rgba(120,220,160,${0.35 + s.hero * 0.6})`
-        this.ctx.fillRect(px + dx - 1.2, py + dy - 1.2, 2.4, 2.4)
-      }
+    this.ctx.strokeStyle = 'rgba(120,220,160,0.75)'
+    for (const t of character.targets) {
+      const x = this.sx(cx + (t.x - cx) * extent, layout)
+      const y = this.sy(cy + (t.y - cy) * extent, layout)
+      // Glyph local +Y is its long axis; angle 0 is upright.
+      const a = Math.max(-state.maxTilt, Math.min(state.maxTilt, t.angle * state.alignHero))
+      const dx = -Math.sin(a) * len
+      const dy = -Math.cos(a) * len
+      this.ctx.beginPath()
+      this.ctx.moveTo(x - dx, y - dy)
+      this.ctx.lineTo(x + dx, y + dy)
+      this.ctx.stroke()
     }
   }
 }

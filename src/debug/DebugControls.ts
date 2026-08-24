@@ -61,7 +61,7 @@ export class DebugControls {
       letterSpacing: '0.08em',
       textTransform: 'uppercase',
     } satisfies Partial<CSSStyleDeclaration>)
-    header.innerHTML = `<span>S · glyph field</span><span data-chev>—</span>`
+    header.innerHTML = `<span>Procedural Glyph Field</span><span data-chev>&mdash;</span>`
     header.onclick = () => {
       this.collapsed = !this.collapsed
       this.body.style.display = this.collapsed ? 'none' : 'block'
@@ -195,6 +195,130 @@ export class DebugControls {
       row.appendChild(btn)
     }
     this.body.appendChild(row)
+  }
+
+  /**
+   * A text field. Inputs are tagged `data-typing` so the global keyboard
+   * shortcuts can ignore keystrokes while the user is typing a character or
+   * pasting a font URL.
+   */
+  text(spec: {
+    label: string
+    value: string
+    placeholder?: string
+    width?: string
+    onInput?: (v: string) => void
+    onEnter?: (v: string) => void
+  }): { input: HTMLInputElement; set: (v: string) => void } {
+    const wrap = document.createElement('div')
+    wrap.style.margin = '5px 0'
+
+    const name = document.createElement('div')
+    name.textContent = spec.label
+    name.style.marginBottom = '3px'
+
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.value = spec.value
+    input.dataset.typing = 'true'
+    if (spec.placeholder) input.placeholder = spec.placeholder
+    Object.assign(input.style, {
+      width: '100%',
+      boxSizing: 'border-box',
+      padding: '5px 6px',
+      background: '#0b0b0b',
+      border: `1px solid ${CSS.line}`,
+      borderRadius: '3px',
+      color: CSS.peak,
+      font: 'inherit',
+      outline: 'none',
+    } satisfies Partial<CSSStyleDeclaration>)
+    input.addEventListener('focus', () => (input.style.borderColor = CSS.low))
+    input.addEventListener('blur', () => (input.style.borderColor = CSS.line))
+    if (spec.onInput) input.addEventListener('input', () => spec.onInput!(input.value))
+    if (spec.onEnter) {
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault()
+          spec.onEnter!(input.value)
+        }
+        e.stopPropagation()
+      })
+    } else {
+      input.addEventListener('keydown', (e) => e.stopPropagation())
+    }
+
+    wrap.append(name, input)
+    this.body.appendChild(wrap)
+    return { input, set: (v: string) => (input.value = v) }
+  }
+
+  /** A dropdown. `options` can be replaced later via the returned setter. */
+  select(spec: {
+    label: string
+    options: Array<{ value: string; label: string }>
+    value?: string
+    onChange: (v: string) => void
+  }): { set: (opts: Array<{ value: string; label: string }>, value?: string) => void } {
+    const wrap = document.createElement('div')
+    wrap.style.margin = '5px 0'
+    const name = document.createElement('div')
+    name.textContent = spec.label
+    name.style.marginBottom = '3px'
+
+    const el = document.createElement('select')
+    Object.assign(el.style, {
+      width: '100%',
+      padding: '4px 6px',
+      background: '#0b0b0b',
+      border: `1px solid ${CSS.line}`,
+      borderRadius: '3px',
+      color: CSS.peak,
+      font: 'inherit',
+      outline: 'none',
+    } satisfies Partial<CSSStyleDeclaration>)
+    el.addEventListener('keydown', (e) => e.stopPropagation())
+    el.addEventListener('change', () => spec.onChange(el.value))
+
+    const fill = (opts: Array<{ value: string; label: string }>, value?: string) => {
+      el.textContent = ''
+      for (const o of opts) {
+        const opt = document.createElement('option')
+        opt.value = o.value
+        opt.textContent = o.label
+        el.appendChild(opt)
+      }
+      if (value !== undefined) el.value = value
+    }
+    fill(spec.options, spec.value)
+
+    wrap.append(name, el)
+    this.body.appendChild(wrap)
+    return { set: fill }
+  }
+
+  /** A one-line status line whose text and colour are set imperatively. */
+  status(): { set: (text: string, kind?: 'idle' | 'busy' | 'ok' | 'error') => void } {
+    const el = document.createElement('div')
+    Object.assign(el.style, {
+      margin: '6px 0',
+      padding: '5px 7px',
+      border: `1px solid ${CSS.line}`,
+      borderRadius: '3px',
+      color: CSS.low,
+      minHeight: '13px',
+      whiteSpace: 'normal',
+      lineHeight: '1.4',
+    } satisfies Partial<CSSStyleDeclaration>)
+    this.body.appendChild(el)
+    return {
+      set: (text: string, kind: 'idle' | 'busy' | 'ok' | 'error' = 'idle') => {
+        el.textContent = text
+        el.style.color =
+          kind === 'error' ? '#ff7a5c' : kind === 'ok' ? CSS.peak : kind === 'busy' ? CSS.high : CSS.low
+        el.style.borderColor = kind === 'error' ? '#5c2a20' : CSS.line
+      },
+    }
   }
 
   /** A live text readout, repainted every frame. */

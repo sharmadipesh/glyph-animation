@@ -133,6 +133,11 @@ export class VideoExporter {
     const mimeType = VideoExporter.supportedMimeType()
     if (!mimeType) throw new Error('No MediaRecorder codec available in this browser')
     if (this.running) return null
+    // Never silently fall back to another face: if the glyph assets are not
+    // installed, the export would not be the thing the user is looking at.
+    if (!this.controller.isReady) {
+      throw new Error('Glyph assets are still loading — export aborted')
+    }
 
     this.running = true
     this.cancelled = false

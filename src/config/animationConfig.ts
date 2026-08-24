@@ -42,9 +42,12 @@ export interface AnimationConfig {
   glyphSize: number
   heroScale: number
   sizeVariance: number
-  compress: number
-  sigma: number
-  band: number
+  /** Target spacing as a multiple of the hero glyph height. */
+  targetSpacing: number
+  /** Cap on the share of instances that may be pulled into the character. */
+  maxTargetFraction: number
+  /** Maximum per-instance formation delay, fraction of the interval. */
+  waveDelay: number
   warpAmp: number
   warpScale: number
   curlAmp: number
@@ -59,6 +62,7 @@ export interface AnimationConfig {
   maxTilt: number
   brightness: number
   dimLevel: number
+  heroBrightness: number
   brightVariance: number
   opacity: number
   smear: number
@@ -91,20 +95,23 @@ export const CONFIG: AnimationConfig = {
    */
   glyphSize: 0.050,
   /** Hero glyphs stay within 2x baseline; the form is not carried by scale alone. */
-  heroScale: 1.72,
-  /** +-26% — restrained, so every glyph reads as a letter. */
-  sizeVariance: 0.26,
+  heroScale: 1.9,
+  /** +-20% — restrained, so background size noise never competes with the hero lift. */
+  sizeVariance: 0.2,
 
-  /** Peak lateral compression at the centreline. Must stay well below 1. */
-  compress: 0.34,
+
   /**
-   * Width of the compression influence. Wide enough that the surrounding field
-   * curves into the S rather than stepping, but local enough that the far field
-   * keeps its baseline spacing instead of banding across the whole frame.
+   * Target spacing, as a multiple of hero glyph *quad* height. The drawn ink is
+   * about 78% of the quad, so 0.85 puts roughly 1.1 ink-heights between
+   * neighbours: the strokes read as continuous lanes with every silhouette
+   * still separate. Much below this they fuse into a solid mass; much above and
+   * the character goes sparser than the field it is supposed to stand out from.
    */
-  sigma: 0.34,
-  /** Half-width of the hero band. */
-  band: 0.135,
+  targetSpacing: 0.85,
+  /** Leaves most instances in the surrounding field, as the references show. */
+  maxTargetFraction: 0.45,
+  /** ~8% of the interval: organic, but still one coordinated sweep. */
+  waveDelay: 0.08,
 
   warpAmp: 0.075,
   warpScale: 0.62,
@@ -132,7 +139,9 @@ export const CONFIG: AnimationConfig = {
   maxTilt: 0.7,
 
   brightness: 1.0,
-  dimLevel: 0.44,
+  dimLevel: 0.3,
+  /** Peak brightness of a fully formed hero glyph. */
+  heroBrightness: 1.0,
   brightVariance: 0.11,
   opacity: 1.0,
 

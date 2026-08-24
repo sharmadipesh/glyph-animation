@@ -1,22 +1,21 @@
 import * as THREE from 'three'
 import type { AnimationState } from '../animation/AnimationState'
 import { GlyphField } from '../animation/GlyphField'
-import { SCurve } from '../animation/ShapeField'
 import type { CompositionLayout } from '../composition/Composition'
 import { pixelsPerUnit } from '../composition/Composition'
 import { LUMA } from '../config/palette'
-import { buildGlyphAtlas, GLYPH_ASPECT } from './GlyphAtlas'
+import type { GlyphDefinition } from '../glyph/GlyphDefinition'
+import { DEFAULT_GLYPH } from '../glyph/GlyphDefinition'
+import { GlyphAtlasCache, type GlyphAtlas } from './GlyphAtlas'
 import { GLYPH_FRAG, GLYPH_VERT } from './GlyphShader'
 
 export type BlendMode = 'max' | 'normal'
 
 /**
- * Owns the instanced draw and the capital-S centreline.
+ * Owns the instanced draw and the small-glyph atlas.
  *
  * One InstancedBufferGeometry, one RawShaderMaterial, one draw call for the
- * whole field. The centreline polyline is rebuilt on the CPU each frame by
- * SCurve and uploaded as a small float texture, so the vertex shader can find
- * its nearest point without any shape maths of its own.
+ * whole field, whatever the character is.
  *
  * Blending defaults to MAX. It is order-independent (so no per-frame depth sort
  * and no non-determinism) and cannot blow out where glyphs meet. It is not
@@ -27,16 +26,14 @@ export class GlyphRenderer {
   readonly field: GlyphField
   readonly mesh: THREE.Mesh
   readonly material: THREE.RawShaderMaterial
-  readonly curve: SCurve
-  readonly glyphPreview: HTMLCanvasElement
 
   private uniforms: Record<string, THREE.IUniform>
+  private atlasCache = new GlyphAtlasCache()
+  private atlas: GlyphAtlas
 
-  constructor(capacity: number, strokeWeight = 0.19) {
+  constructor(capacity: number, def: GlyphDefinition = DEFAULT_GLYPH) {
     this.field = new GlyphField(capacity)
-    this.curve = new SCurve()
-    const atlas = buildGlyphAtlas(strokeWeight)
-    this.glyphPreview = atlas.preview
+    this.atlas = this.atlasCache.get(def)
 
     this.uniforms = {
       uTime: { value: 0 },
@@ -45,39 +42,39 @@ export class GlyphRenderer {
       uDrift: { value: new THREE.Vector2() },
       uDriftDir: { value: new THREE.Vector2(0, 1) },
 
-      uCurve: { value: this.curve.texture },
       uFormation: { value: 0 },
-      uCompress: { value: 0.44 },
-      uSigma: { value: 0.5 },
-      uBand: { value: 0.115 },
+      uWaveDelay: { value: 0.1 },
+      uCharCenter: { value: new THREE.Vector2() },
+      uExtent: { value: 1 },
+      uPosSpan: { value: new THREE.Vector4(0, 1, 0.05, 0.9) },
+      uScaleSpan: { value: new THREE.Vector4(0.2, 1, 0.3, 1) },
 
       uWarpAmp: { value: 0.075 },
       uWarpScale: { value: 0.62 },
       uWarpTime: { value: 0 },
       uCurlAmp: { value: 0.16 },
       uCurlScale: { value: 0.9 },
-      uFlowAlong: { value: 0.6 },
 
-      uBaseSize: { value: 0.052 },
-      uHeroScale: { value: 1.85 },
-      uSizeVar: { value: 0.22 },
+      uBaseSize: { value: 0.05 },
+      uHeroScale: { value: 1.7 },
+      uSizeVar: { value: 0.26 },
       uAlignBase: { value: 0.1 },
-      uAlignHero: { value: 0.66 },
-      uRotChaos: { value: 0.65 },
+      uAlignHero: { value: 0.62 },
+      uRotChaos: { value: 0.5 },
       uRotFieldScale: { value: 0.8 },
       uRotJitter: { value: 0.24 },
       uMaxTilt: { value: 0.7 },
-      uDimLevel: { value: 0.55 },
+      uDimLevel: { value: 0.44 },
       uBrightness: { value: 1 },
       uBrightVar: { value: 0.11 },
+      uHeroBright: { value: 1 },
       uOpacity: { value: 1 },
-      uSmear: { value: 0 },
       uPxPerUnit: { value: 600 },
       uDilateRef: { value: 5 },
-      uGlyphAspect: { value: GLYPH_ASPECT },
+      uGlyphAspect: { value: this.atlas.aspect },
       uSeed: { value: 0 },
 
-      uGlyph: { value: atlas.texture },
+      uGlyph: { value: this.atlas.texture },
       uLumaFloor: { value: LUMA.floor },
       uLumaPeak: { value: LUMA.peak },
       uAA: { value: 1.0 },
@@ -97,6 +94,26 @@ export class GlyphRenderer {
     this.mesh = new THREE.Mesh(this.field.geometry, this.material)
     this.mesh.frustumCulled = false
     this.mesh.renderOrder = 1
+  }
+
+  get currentAtlas(): GlyphAtlas {
+    return this.atlas
+  }
+
+  get glyphPreview(): HTMLCanvasElement {
+    return this.atlas.preview
+  }
+
+  /**
+   * Swap the small-glyph atlas. The aspect uniform moves with it — a constant
+   * ratio would squeeze an I and stretch a W.
+   */
+  setGlyph(def: GlyphDefinition, dilate = 0): GlyphAtlas {
+    const next = this.atlasCache.get(def, dilate)
+    this.atlas = next
+    this.uniforms.uGlyph.value = next.texture
+    this.uniforms.uGlyphAspect.value = next.aspect
+    return next
   }
 
   setBlendMode(mode: BlendMode): void {
@@ -120,16 +137,12 @@ export class GlyphRenderer {
     this.material.needsUpdate = true
   }
 
-  setGlyphStroke(strokeWeight: number): void {
-    this.uniforms.uGlyph.value = buildGlyphAtlas(strokeWeight).texture
+  /** Centre the macro character contracts toward. */
+  setCharacterCenter(x: number, y: number): void {
+    ;(this.uniforms.uCharCenter.value as THREE.Vector2).set(x, y)
   }
 
-  rebuildLattice(
-    layout: CompositionLayout,
-    count: number,
-    seed: number,
-    jitter: number,
-  ): number {
+  rebuildLattice(layout: CompositionLayout, count: number, seed: number, jitter: number): number {
     const realised = this.field.build(layout.domain, count, seed, jitter)
     const u = this.uniforms
     ;(u.uDomainMin.value as THREE.Vector2).set(layout.domain.minX, layout.domain.minY)
@@ -138,35 +151,34 @@ export class GlyphRenderer {
     return realised
   }
 
-  /** Push one frame of animated state into the uniforms and rebuild the S curve. */
+  /** Push one frame of animated state into the uniforms. No allocation. */
   apply(state: AnimationState, layout: CompositionLayout, pixelHeight: number): void {
-    this.curve.update({
-      centerX: state.centerX,
-      centerY: state.centerY,
-      scale: state.shapeScale,
-      stretchX: state.shapeStretchX,
-      stretchY: state.shapeStretchY,
-      rot: state.shapeRot,
-      wobble: state.wobble,
-      phase: state.wobblePhase,
-    })
-
     const u = this.uniforms
     u.uTime.value = state.time
     ;(u.uDrift.value as THREE.Vector2).set(state.driftX, state.driftY)
     ;(u.uDriftDir.value as THREE.Vector2).set(state.driftDirX, state.driftDirY)
 
     u.uFormation.value = state.formation
-    u.uCompress.value = state.compress
-    u.uSigma.value = state.sigma
-    u.uBand.value = state.band
+    u.uWaveDelay.value = state.waveDelay
+    u.uExtent.value = state.extent
+    ;(u.uPosSpan.value as THREE.Vector4).set(
+      state.posSpan[0],
+      state.posSpan[1],
+      state.rotSpan[0],
+      state.rotSpan[1],
+    )
+    ;(u.uScaleSpan.value as THREE.Vector4).set(
+      state.scaleSpan[0],
+      state.scaleSpan[1],
+      state.brightSpan[0],
+      state.brightSpan[1],
+    )
 
     u.uWarpAmp.value = state.warpAmp
     u.uWarpScale.value = state.warpScale
     u.uWarpTime.value = state.warpTime
     u.uCurlAmp.value = state.curlAmp
     u.uCurlScale.value = state.curlScale
-    u.uFlowAlong.value = state.flowAlong
 
     u.uBaseSize.value = state.glyphSize
     u.uHeroScale.value = state.heroScale
@@ -179,8 +191,8 @@ export class GlyphRenderer {
     u.uDimLevel.value = state.dimLevel
     u.uBrightness.value = state.brightness
     u.uBrightVar.value = state.brightVariance
+    u.uHeroBright.value = state.heroBrightness
     u.uOpacity.value = state.opacity
-    u.uSmear.value = state.smear
 
     u.uPxPerUnit.value = pixelsPerUnit(layout, pixelHeight)
   }
@@ -193,6 +205,6 @@ export class GlyphRenderer {
   dispose(): void {
     this.material.dispose()
     this.field.dispose()
-    this.curve.texture.dispose()
+    this.atlasCache.dispose()
   }
 }

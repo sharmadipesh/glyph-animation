@@ -31,8 +31,12 @@ export class GlyphField {
 
   private baseAttr: THREE.InstancedBufferAttribute
   private randAttr: THREE.InstancedBufferAttribute
+  private targetAttr: THREE.InstancedBufferAttribute
+  private formAttr: THREE.InstancedBufferAttribute
   private baseArray: Float32Array
   private randArray: Float32Array
+  private targetArray: Float32Array
+  private formArray: Float32Array
   private currentCount = 0
 
   constructor(capacity: number = MAX_INSTANCES) {
@@ -48,12 +52,21 @@ export class GlyphField {
 
     this.baseArray = new Float32Array(capacity * 2)
     this.randArray = new Float32Array(capacity * 4)
+    // Macro-character target: world position, plus (formWeight, angle, scale,
+    // wave). Instances that stay in the background field carry formWeight 0.
+    this.targetArray = new Float32Array(capacity * 2)
+    this.formArray = new Float32Array(capacity * 4)
     this.baseAttr = new THREE.InstancedBufferAttribute(this.baseArray, 2)
     this.randAttr = new THREE.InstancedBufferAttribute(this.randArray, 4)
-    this.baseAttr.setUsage(THREE.DynamicDrawUsage)
-    this.randAttr.setUsage(THREE.DynamicDrawUsage)
+    this.targetAttr = new THREE.InstancedBufferAttribute(this.targetArray, 2)
+    this.formAttr = new THREE.InstancedBufferAttribute(this.formArray, 4)
+    for (const a of [this.baseAttr, this.randAttr, this.targetAttr, this.formAttr]) {
+      a.setUsage(THREE.DynamicDrawUsage)
+    }
     this.geometry.setAttribute('aBase', this.baseAttr)
     this.geometry.setAttribute('aRand', this.randAttr)
+    this.geometry.setAttribute('aTarget', this.targetAttr)
+    this.geometry.setAttribute('aForm', this.formAttr)
 
     // Positions are computed in the shader, so the CPU cannot know the bounds.
     this.geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e6)
@@ -119,7 +132,51 @@ export class GlyphField {
     this.baseAttr.updateRanges = [{ start: 0, count: i * 2 }]
     this.randAttr.updateRanges = [{ start: 0, count: i * 4 }]
     this.geometry.instanceCount = i
+
+    // A rebuilt lattice invalidates every assignment; clear rather than leave
+    // instances pointing at targets that belonged to different positions.
+    this.clearTargets()
     return i
+  }
+
+  /** Read-only view of the base positions, for target assignment. */
+  get basePositions(): Float32Array {
+    return this.baseArray
+  }
+
+  clearTargets(): void {
+    this.formArray.fill(0, 0, this.currentCount * 4)
+    this.targetArray.fill(0, 0, this.currentCount * 2)
+    this.markTargetsDirty()
+  }
+
+  /**
+   * Write one instance's macro-character target.
+   * `angle` is the fully-aligned stroke angle; the shader scales it by the
+   * alignment uniform, so changing alignment costs nothing here.
+   */
+  setTarget(
+    index: number,
+    x: number,
+    y: number,
+    weight: number,
+    angle: number,
+    scale: number,
+    wave: number,
+  ): void {
+    this.targetArray[index * 2] = x
+    this.targetArray[index * 2 + 1] = y
+    this.formArray[index * 4] = weight
+    this.formArray[index * 4 + 1] = angle
+    this.formArray[index * 4 + 2] = scale
+    this.formArray[index * 4 + 3] = wave
+  }
+
+  markTargetsDirty(): void {
+    this.targetAttr.needsUpdate = true
+    this.formAttr.needsUpdate = true
+    this.targetAttr.updateRanges = [{ start: 0, count: this.currentCount * 2 }]
+    this.formAttr.updateRanges = [{ start: 0, count: this.currentCount * 4 }]
   }
 
   dispose(): void {
